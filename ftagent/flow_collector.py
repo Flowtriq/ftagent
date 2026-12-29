@@ -1028,6 +1028,7 @@ class FlowCollector:
         self._datagrams_rejected = 0
         self._records_parsed = 0
         self._last_template_prune: float = 0.0
+        self._bind_failed: bool = False
 
     def start(self, shutdown: threading.Event) -> None:
         """Run the UDP listener loop (blocking — call from a daemon thread)."""
@@ -1039,8 +1040,16 @@ class FlowCollector:
         except OSError:
             pass
         self._sock.settimeout(1.0)  # allow shutdown check every second
-        self._sock.bind((self.bind_addr, self.port))
+        try:
+            self._sock.bind((self.bind_addr, self.port))
+        except OSError as e:
+            logger.error("Flow collector FAILED to bind %s:%d: %s",
+                         self.bind_addr, self.port, e)
+            self._running = False
+            self._bind_failed = True
+            return
         self._running = True
+        self._bind_failed = False
 
         logger.info("Flow collector listening on %s:%d (protocol=%s)",
                     self.bind_addr, self.port, self.protocol)

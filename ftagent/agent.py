@@ -26,7 +26,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.9.65"
+VERSION = "1.9.66"
 CONFIG_PATH = "/etc/ftagent/config.json"
 DEFAULT_CONFIG = {
     "api_key": "",
@@ -5818,7 +5818,7 @@ class Agent:
                     "hypervisor_mode": self.hypervisor_mode,
                     # Hybrid mode: report whether agent has PCAP active (Feature 5)
                     "pcap_active": self.pcap.enabled,
-                    "flow_active": self.flow is not None,
+                    "flow_active": self.flow is not None and not getattr(self.flow, '_bind_failed', False),
                     # Interface visibility for dashboard dropdown and diagnostics
                     "interface": self.monitor.interface,
                     "available_interfaces": self._get_available_interfaces(),
@@ -6153,8 +6153,13 @@ class Agent:
                 # Write effective config + dashboard overrides back to config.json
                 self._save_dashboard_overrides(_dash_overrides)
             elif flow_cfg.get("enabled") and self.flow:
-                # Update node IP filter (in case node IP changes)
-                self.flow.aggregator.node_ip = flow_cfg.get("node_ip", "")
+                # Clear flow collector if bind failed so it retries next cycle
+                if getattr(self.flow, '_bind_failed', False):
+                    logger.warning("Flow collector bind failed, clearing for retry")
+                    self.flow = None
+                else:
+                    # Update node IP filter (in case node IP changes)
+                    self.flow.aggregator.node_ip = flow_cfg.get("node_ip", "")
             elif not flow_cfg.get("enabled") and self.flow:
                 logger.info("Flow collector disabled by server config")
                 self.flow = None  # thread will exit on next shutdown check
@@ -7583,7 +7588,7 @@ class MirrorAgent(Agent):
                     "gre_dedup_enabled": self.gre_decap.enabled,
                     "hypervisor_mode": False,
                     "pcap_active": self.pcap.enabled,
-                    "flow_active": self.flow is not None,
+                    "flow_active": self.flow is not None and not getattr(self.flow, '_bind_failed', False),
                     # Mirror-specific
                     "mirror_mode": True,
                     "mirror_flow_only": self._flow_only,
