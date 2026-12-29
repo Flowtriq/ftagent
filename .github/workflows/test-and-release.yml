@@ -16,7 +16,9 @@ jobs:
   # ── Stage 1: Unit tests (runs on GitHub-hosted runners, fast) ────────────
   unit-tests:
     name: Unit Tests (Python ${{ matrix.python-version }})
-    runs-on: ubuntu-latest
+    # ubuntu-latest moved to 26.04, which has no Python 3.9 build; agents
+    # still run on 3.9 hosts, so keep testing it on 24.04.
+    runs-on: ubuntu-24.04
     strategy:
       matrix:
         python-version: ['3.9', '3.10', '3.11', '3.12']
