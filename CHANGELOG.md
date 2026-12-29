@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.9.67] — 2026-12-29
+
+### Fixed
+- **UDP floods classified as TCP.** The kernel-counter fallback read only `Udp: InDatagrams`, which excludes datagrams sent to closed ports (`NoPorts`) and buffer overflows (`InErrors`). Most UDP floods hit closed ports, so they were invisible to that fallback and incidents were labelled `tcp_flood`/`ack_flood`. All three counters are now summed.
+- **tcpdump mode had no packet statistics.** In the default tcpdump mode the analyser never saw a packet, so protocol breakdown, source IPs, destination ports, TCP flags, packet sizes, TTLs and DNS queries were empty or came from kernel counters. A new `RingTailer` reads a fixed-size slice from the tail of the ring files (raw struct parsing, constant cost at any packet rate) and feeds the analyser during the incident, weighted to the kernel packet count. The host's own replies (RSTs, unreachables) are excluded.
+- **Classification voted on post-attack traffic.** Votes now only count while traffic is above threshold, so the decay seconds after a flood cannot decide its type.
+- **tcpdump ring restarted every 90 seconds.** `-W 3` with `-G` makes tcpdump exit after three files, leaving a capture gap and often an empty pre-attack buffer. The ring now rotates continuously and the agent's cleanup keeps the newest three files.
+- **Slow detection.** Confirmation now scales with how far traffic is above threshold: the full `confirm_ticks` just over the line, 2 ticks at 2x, 1 tick at 4x, immediate above 5x the floor.
+- **Second waves missed during cooldown.** A flood that stays above threshold for 10 consecutive seconds during the post-attack cooldown now opens a new incident instead of being suppressed.
+- **Legacy service files.** Old installs whose unit runs `.../dist-packages/ftagent/agent.py` directly broke on upgrade and restarted forever. The agent rewrites that `ExecStart` line to `python3 -m ftagent` on startup.
+- **Two agents on one host.** A second copy now refuses to start (manual run) or waits (under systemd) instead of running a second capture into the same ring directory.
+
+---
+
 ## [1.9.0] — 2026-05-07
 
 ### Added

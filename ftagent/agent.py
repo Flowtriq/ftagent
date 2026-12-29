@@ -26,7 +26,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.9.66"
+VERSION = "1.9.67"
 CONFIG_PATH = "/etc/ftagent/config.json"
 DEFAULT_CONFIG = {
     "api_key": "",
@@ -893,8 +893,13 @@ class PPSMonitor:
                 elif header.startswith("Udp:"):
                     cols = header.split()
                     vals = values.split()
-                    if "InDatagrams" in cols:
-                        udp_in = int(vals[cols.index("InDatagrams")])
+                    # InDatagrams only counts datagrams delivered to an open
+                    # socket. A flood aimed at closed ports lands in NoPorts and
+                    # a socket-buffer overflow in InErrors, so without them a
+                    # UDP flood is invisible here and reads as TCP traffic.
+                    for _col in ("InDatagrams", "NoPorts", "InErrors"):
+                        if _col in cols:
+                            udp_in += int(vals[cols.index(_col)])
                 elif header.startswith("Icmp:"):
                     cols = header.split()
                     vals = values.split()
@@ -1528,6 +1533,91 @@ class TrafficAnalyser:
                     self.payload_signatures[name] = self.payload_signatures.get(name, 0) + 1
                     break
 
+    def ingest_raw(self, src: str, proto: int, sport: int, dport: int,
+                   tcp_flags: int, length: int, ttl: int, frag: bool,
+                   payload: bytes = b"", ioc_matcher=None, weight: int = 1) -> None:
+        """Record one packet parsed from a tcpdump ring file (no scapy).
+        Mirrors _process_packet_unlocked so tcpdump mode gets the same
+        protocol, flag, source, port, size and TTL statistics as scapy mode.
+        weight > 1 when the ring reader samples every Nth packet."""
+        with self._lock:
+            w = max(1, int(weight))
+            self.total_packets += w
+            if frag:
+                self.fragment_count += w
+            if src in self.src_ips:
+                self.src_ips[src] += w
+            elif len(self.src_ips) < self.MAX_SRC_IPS:
+                self.src_ips[src] = w
+            else:
+                self._evict_low_count_ips()
+            self._src_ip_hll.add(src)
+            if len(self.pkt_lengths) < self.MAX_PKT_SAMPLES:
+                self.pkt_lengths.append(length)
+            if len(self.ttl_values) < self.MAX_PKT_SAMPLES:
+                self.ttl_values.append(ttl)
+            if src in self.src_ip_detail:
+                d = self.src_ip_detail[src]
+            elif len(self.src_ip_detail) < self.MAX_SRC_IPS:
+                d = {"tcp": 0, "udp": 0, "icmp": 0, "other": 0, "syn": 0, "ack": 0, "bytes": 0, "ttls": set()}
+                self.src_ip_detail[src] = d
+            else:
+                d = None
+            if d is not None:
+                d["bytes"] += length * w
+                if len(d["ttls"]) < self.MAX_TTL_PER_IP:
+                    d["ttls"].add(ttl)
+            if proto == 6:
+                self.dst_ports[dport] = self.dst_ports.get(dport, 0) + w
+                self.src_ports[sport] = self.src_ports.get(sport, 0) + w
+                if d is not None:
+                    d["tcp"] += w
+                if tcp_flags & 0x02:
+                    self.tcp_flags["SYN"] += w
+                    if d is not None: d["syn"] += w
+                if tcp_flags & 0x10:
+                    self.tcp_flags["ACK"] += w
+                    if d is not None: d["ack"] += w
+                if tcp_flags & 0x04: self.tcp_flags["RST"] += w
+                if tcp_flags & 0x01: self.tcp_flags["FIN"] += w
+                if tcp_flags & 0x08: self.tcp_flags["PSH"] += w
+                if tcp_flags & 0x20: self.tcp_flags["URG"] += w
+            elif proto == 17:
+                self.dst_ports[dport] = self.dst_ports.get(dport, 0) + w
+                self.src_ports[sport] = self.src_ports.get(sport, 0) + w
+                if d is not None:
+                    d["udp"] += w
+                # DNS query name (standard query, QR=0) to UDP/53
+                if dport == 53 and len(payload) > 12 and not (payload[2] & 0x80):
+                    try:
+                        labels, i = [], 12
+                        while i < len(payload) and payload[i] and len(labels) < 20:
+                            n = payload[i]
+                            labels.append(payload[i + 1:i + 1 + n].decode(errors="ignore"))
+                            i += 1 + n
+                        qname = ".".join(labels) + "."
+                        if qname in self.dns_queries or len(self.dns_queries) < self.MAX_DNS_QUERIES:
+                            self.dns_queries[qname] = self.dns_queries.get(qname, 0) + w
+                    except Exception:
+                        pass
+            elif proto == 1:
+                if d is not None:
+                    d["icmp"] += w
+            else:
+                if d is not None:
+                    d["other"] += w
+            if payload:
+                if ioc_matcher is not None and len(self.ioc_hits) < self.MAX_IOC_HITS:
+                    hit = ioc_matcher.check(payload)
+                    if hit:
+                        self.ioc_hits.append(hit)
+                if len(self.payload_signatures) < 100:
+                    head = payload[:8]
+                    for sig, name in _PAYLOAD_SIGS.items():
+                        if head.startswith(sig):
+                            self.payload_signatures[name] = self.payload_signatures.get(name, 0) + w
+                            break
+
     def src_ip_entropy(self) -> float:
         total = sum(self.src_ips.values())
         if total == 0:
@@ -1982,6 +2072,259 @@ def detect_gre_tunnels() -> list:
 # PCAP Capture
 # ---------------------------------------------------------------------------
 
+class RingTailer:
+    """Packet statistics for tcpdump mode, read from the tail of the ring files.
+
+    tcpdump never hands packets to Python, so without this the analyser stays
+    empty and classification, source IPs, ports, packet sizes and TTLs fall
+    back to kernel counters or nothing. Each call reads at most a fixed number
+    of bytes from the end of the newest ring file, finds the first complete
+    record in that slice and parses forward (raw struct parsing, no scapy).
+    The cost is the same at 1,000 or 10,000,000 packets per second, so it can
+    never hold up the detection loop."""
+
+    TAIL_BYTES = 2 * 1024 * 1024
+    MAX_PACKETS = 20000
+
+    def __init__(self, pcap: "PcapCapture"):
+        self.pcap = pcap
+        self._last_fed_ts = 0.0
+        self._local_ips: set = set()
+        self._local_ips_at = 0.0
+
+    def local_ips(self) -> set:
+        """Addresses on this host. tcpdump records both directions, and the
+        host's own replies (RSTs, ICMP unreachables) must not count as attack
+        traffic or be listed as an attacker. Refreshed every 5 minutes."""
+        if time.time() - self._local_ips_at < 300 and self._local_ips:
+            return self._local_ips
+        ips = set()
+        try:
+            import subprocess
+            out = subprocess.run(["ip", "-o", "addr", "show"], capture_output=True,
+                                 text=True, timeout=3).stdout
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) >= 4 and parts[2] in ("inet", "inet6"):
+                    ips.add(parts[3].split("/")[0])
+        except Exception:
+            pass
+        self._local_ips = ips
+        self._local_ips_at = time.time()
+        return ips
+
+    @staticmethod
+    def _open_header(f):
+        import struct
+        hdr = f.read(24)
+        if len(hdr) < 24:
+            return None
+        magic = struct.unpack("<I", hdr[:4])[0]
+        if magic in (0xa1b2c3d4, 0xa1b23c4d):
+            endian = "<"
+        elif magic in (0xd4c3b2a1, 0x4d3cb2a1):
+            endian = ">"
+        else:
+            return None
+        nsec = magic in (0xa1b23c4d, 0x4d3cb2a1)
+        linktype = struct.unpack(endian + "I", hdr[20:24])[0]
+        return endian, linktype, nsec
+
+    @staticmethod
+    def parse_packet(data: bytes, linktype: int):
+        """Return (src, proto, sport, dport, flags, ip_len, ttl, frag, payload)
+        for an IPv4 or IPv6 packet, or None."""
+        import struct
+        import socket as _sock
+        if linktype == 1:            # Ethernet
+            if len(data) < 14:
+                return None
+            off = 12
+            etype = struct.unpack("!H", data[off:off + 2])[0]
+            off = 14
+            while etype in (0x8100, 0x88a8) and len(data) >= off + 4:
+                etype = struct.unpack("!H", data[off + 2:off + 4])[0]
+                off += 4
+        elif linktype == 113:        # Linux cooked (SLL)
+            if len(data) < 16:
+                return None
+            etype = struct.unpack("!H", data[14:16])[0]
+            off = 16
+        elif linktype == 276:        # Linux cooked v2 (SLL2)
+            if len(data) < 20:
+                return None
+            etype = struct.unpack("!H", data[0:2])[0]
+            off = 20
+        elif linktype in (101, 12, 228, 229):  # raw IP
+            if not data:
+                return None
+            etype = 0x0800 if (data[0] >> 4) == 4 else 0x86DD
+            off = 0
+        else:
+            return None
+        if etype == 0x0800:
+            if len(data) < off + 20:
+                return None
+            vihl = data[off]
+            ihl = (vihl & 0x0F) * 4
+            ip_len = struct.unpack("!H", data[off + 2:off + 4])[0]
+            fl = struct.unpack("!H", data[off + 6:off + 8])[0]
+            frag = bool(fl & 0x2000) or (fl & 0x1FFF) > 0
+            ttl = data[off + 8]
+            proto = data[off + 9]
+            src = _sock.inet_ntoa(data[off + 12:off + 16])
+            l4 = off + ihl
+            first_frag = (fl & 0x1FFF) == 0
+        elif etype == 0x86DD:
+            if len(data) < off + 40:
+                return None
+            ip_len = struct.unpack("!H", data[off + 4:off + 6])[0] + 40
+            proto = data[off + 6]
+            ttl = data[off + 7]
+            src = _sock.inet_ntop(_sock.AF_INET6, data[off + 8:off + 24])
+            l4 = off + 40
+            frag = proto == 44
+            first_frag = True
+            if proto == 44 and len(data) >= l4 + 8:
+                proto = data[l4]
+                first_frag = (struct.unpack("!H", data[l4 + 2:l4 + 4])[0] >> 3) == 0
+                l4 += 8
+            if proto == 58:
+                proto = 1           # count ICMPv6 with ICMP
+        else:
+            return None
+        sport = dport = flags = 0
+        payload = b""
+        if first_frag and proto == 6 and len(data) >= l4 + 14:
+            sport, dport = struct.unpack("!HH", data[l4:l4 + 4])
+            flags = data[l4 + 13]
+            doff = (data[l4 + 12] >> 4) * 4
+            payload = data[l4 + doff:l4 + doff + 256]
+        elif first_frag and proto == 17 and len(data) >= l4 + 8:
+            sport, dport = struct.unpack("!HH", data[l4:l4 + 4])
+            payload = data[l4 + 8:l4 + 8 + 256]
+        return src, proto, sport, dport, flags, ip_len, ttl, frag, payload
+
+    @staticmethod
+    def _plausible(buf, off: int, endian: str, nsec: bool, now: int) -> int:
+        """Return incl_len if a record header at off looks real, else -1."""
+        import struct
+        if off + 16 > len(buf):
+            return -1
+        ts, frac, incl, orig = struct.unpack_from(endian + "IIII", buf, off)
+        if not (now - 300 <= ts <= now + 60):
+            return -1
+        if frac >= (1000000000 if nsec else 1000000):
+            return -1
+        if incl == 0 or incl > 262144 or orig < incl or orig > 262144:
+            return -1
+        return incl
+
+    def sample(self, since_ts: float = 0.0, max_packets: int = 0) -> list:
+        """Parse up to MAX_PACKETS records from the tail of the newest ring
+        files. Returns [(ts, parsed_tuple)] in time order."""
+        import glob as _glob
+        import struct
+        ring_dir = self.pcap._ring_dir
+        if not ring_dir:
+            return []
+        try:
+            files = sorted(_glob.glob(os.path.join(ring_dir, "ring*")),
+                           key=lambda f: os.path.getmtime(f))
+        except OSError:
+            return []
+        now = int(time.time())
+        out: list = []
+        cap = max_packets or self.MAX_PACKETS
+        budget = self.TAIL_BYTES if cap >= self.MAX_PACKETS else max(65536, cap * 120)
+        for path in reversed(files[-2:]):     # newest first, at most two files
+            if budget <= 0 or len(out) >= cap:
+                break
+            try:
+                with open(path, "rb") as f:
+                    h = self._open_header(f)
+                    if h is None:
+                        continue
+                    endian, linktype, nsec = h
+                    size = os.path.getsize(path)
+                    start = max(24, size - budget)
+                    f.seek(start)
+                    buf = f.read(size - start)
+            except OSError:
+                continue
+            budget -= len(buf)
+            off = 0
+            if start > 24:
+                # Mid-file: find an offset where three consecutive headers chain.
+                found = -1
+                limit = min(len(buf), 300000)
+                while off < limit:
+                    n1 = self._plausible(buf, off, endian, nsec, now)
+                    if n1 >= 0:
+                        o2 = off + 16 + n1
+                        n2 = self._plausible(buf, o2, endian, nsec, now)
+                        if n2 >= 0 and self._plausible(buf, o2 + 16 + n2, endian, nsec, now) >= 0:
+                            found = off
+                            break
+                    off += 1
+                if found < 0:
+                    continue
+                off = found
+            recs = []
+            while off + 16 <= len(buf):
+                ts, frac, incl, _orig = struct.unpack_from(endian + "IIII", buf, off)
+                if incl > 262144 or off + 16 + incl > len(buf):
+                    break
+                t = ts + frac / (1e9 if nsec else 1e6)
+                if t > since_ts:
+                    recs.append((t, off + 16, incl))
+                off += 16 + incl
+            local = self.local_ips()
+            for t, o, n in recs[-(cap - len(out)):]:
+                pkt = self.parse_packet(bytes(buf[o:o + n]), linktype)
+                if pkt is not None and pkt[0] not in local:
+                    out.append((t, pkt))
+        out.sort(key=lambda x: x[0])
+        return out
+
+    def window(self, seconds: int = 5, max_packets: int = 0) -> dict:
+        """Protocol, flag, source and port counts for the last `seconds`."""
+        out = {"tcp": 0, "udp": 0, "icmp": 0, "other": 0, "syn": 0, "ack": 0,
+               "src": {}, "dport": {}, "packets": 0}
+        for _t, pkt in self.sample(since_ts=time.time() - seconds, max_packets=max_packets):
+            src, proto, _sport, dport, flags, _l, _ttl, _frag, _pl = pkt
+            key = "tcp" if proto == 6 else "udp" if proto == 17 else "icmp" if proto == 1 else "other"
+            out[key] += 1
+            out["packets"] += 1
+            if proto == 6:
+                if flags & 0x02: out["syn"] += 1
+                if flags & 0x10: out["ack"] += 1
+            out["src"][src] = out["src"].get(src, 0) + 1
+            if dport:
+                out["dport"][dport] = out["dport"].get(dport, 0) + 1
+        return out
+
+    def feed_analyser(self, packets_since: float) -> int:
+        """Sample the packets written since the last call and add them to the
+        analyser, each weighted so the totals match the packet count the
+        kernel saw (`packets_since`). Returns the number of packets parsed."""
+        since = self._last_fed_ts or (time.time() - 5)
+        sampled = self.sample(since_ts=since)
+        if not sampled:
+            return 0
+        self._last_fed_ts = sampled[-1][0]
+        weight = max(1, int(round(packets_since / len(sampled)))) if packets_since > 0 else 1
+        analyser, ioc = self.pcap.analyser, self.pcap.ioc_matcher
+        for _t, pkt in sampled:
+            src, proto, sport, dport, flags, ip_len, ttl, frag, payload = pkt
+            analyser.ingest_raw(src, proto, sport, dport, flags, ip_len, ttl, frag,
+                                payload, ioc, weight=weight)
+        return len(sampled)
+
+    def reset(self) -> None:
+        self._last_fed_ts = time.time() - 5
+
+
 class PcapCapture:
     def __init__(self, cfg: dict, iface: str, analyser: TrafficAnalyser,
                  ioc_matcher: IOCMatcher, gre_decap: "GREDecapsulator" = None,
@@ -1999,6 +2342,7 @@ class PcapCapture:
         self.iface = iface
         self._tcpdump_proc = None
         self._ring_dir = None
+        self.tailer = RingTailer(self)
         self.analyser = analyser
         self.ioc_matcher = ioc_matcher
         self._gre_decap = gre_decap
@@ -2190,7 +2534,10 @@ class PcapCapture:
         snaplen = str(self.snaplen) if self.snaplen else "0"
         tcpdump_cmd = [
             "tcpdump", "-i", self.iface, "-w", ring_file,
-            "-G", "30", "-W", "3", "-s", snaplen, "-q",
+            # No -W: with -G, "-W 3" makes tcpdump exit after three files, so the
+            # ring had a capture gap every 90 seconds and the pre-attack buffer was
+            # often empty. _cleanup_ring_dir keeps the newest three files instead.
+            "-G", "30", "-s", snaplen, "-q",
             "-Z", "root",  # Don't drop privileges — ring dir is root-owned 0700
         ]
 
@@ -2489,8 +2836,12 @@ class PcapCapture:
         self._chunk_index = 0
         self._chunk_size = 500  # packets per chunk file (small for fast first upload)
         self._uploaded_chunks: list = []
-        logger.info("PCAP capture started (%d pre-attack packets)",
-                    len(self.capture_packets))
+        if self.pcap_mode == "tcpdump":
+            logger.info("PCAP capture started (pre-attack ring files copied to %s)",
+                        self._tcpdump_capture_dir)
+        else:
+            logger.info("PCAP capture started (%d pre-attack packets)",
+                        len(self.capture_packets))
         # Start background chunk uploader thread
         if api_client and incident_uuid:
             self._chunk_stop = threading.Event()
@@ -3082,7 +3433,10 @@ class L7Monitor:
             self._requests = self._requests[-10_000:]
 
         if not self._requests:
-            return None
+            # Traffic stopped completely. During an attack, still hand back
+            # (empty) stats so the end-of-attack check runs; returning None here
+            # left L7 incidents open until the next request arrived.
+            return self._compute_stats(now) if self._attack_active else None
         return self._compute_stats(now)
 
     _LOOPBACK_IPS = frozenset({"127.0.0.1", "::1", "127.0.0.53"})
@@ -3250,8 +3604,21 @@ class L7Monitor:
         # Update baseline only when NOT under attack and traffic looks clean.
         # Skip baseline learning if error rate is very high (likely attack traffic
         # arriving during warmup) or RPS is already extreme.
+        # Traffic shape: one IP or one path dominating the window is what a
+        # flood looks like. Such windows must not teach the baseline, or a flood
+        # that starts before the site has organic traffic becomes the baseline
+        # and is never detected.
+        _shape_hits = 0
+        if stats["top_ips"]:
+            _tip = max(stats["top_ips"].values())
+            if _tip / max(total, 1) > 0.3 and _tip > 20:
+                _shape_hits += 1
+        if stats["top_paths"]:
+            _tpa = max(stats["top_paths"].values())
+            if _tpa / max(total, 1) > 0.6 and _tpa > 30:
+                _shape_hits += 1
         if not self._attack_active:
-            is_clean = (error_rate < 60
+            is_clean = (error_rate < 60 and _shape_hits < 2
                         and (self._baseline_samples < 3 or rps < self._baseline_rps * 10))
             if is_clean:
                 if self._baseline_samples < 300:
@@ -3272,8 +3639,9 @@ class L7Monitor:
         if self._rps_threshold_override:
             rps_threshold = self._rps_threshold_override
         elif warmup:
-            # Not enough data yet -- use high absolute floor
-            rps_threshold = 500
+            # Not enough data yet -- use high absolute floor, unless the window
+            # already looks like a flood (one IP and one path dominating).
+            rps_threshold = self._min_rps if _shape_hits >= 2 else 500
         elif baseline_ready:
             # Baseline established -- purely data-driven, no minimum floor
             mult = self._sensitivity_multiplier
@@ -3324,8 +3692,11 @@ class L7Monitor:
             top_threat = max(stats["threat_patterns"].items(), key=lambda x: x[1])[0] if stats.get("threat_patterns") else "unknown"
             reasons.append(f"Threat patterns: {threat_total} hits (top: {top_threat})")
 
-        # Need at least 2 signals AND multiple source IPs (single IP = scanner, not flood)
-        if signals >= 2 and unique_ips >= 3 and not self._attack_active:
+        # Need at least 2 signals AND multiple source IPs (a single IP is usually
+        # a scanner, not a flood). Exception: one or two IPs hammering at more
+        # than twice the threshold with 3+ signals is a single-source flood.
+        _single_source_flood = rps > rps_threshold * 2 and signals >= 3
+        if signals >= 2 and (unique_ips >= 3 or _single_source_flood) and not self._attack_active:
             self._attack_active = True
             self._attack_start = time.monotonic()
             self._attack_peak_rps = rps
@@ -3333,6 +3704,7 @@ class L7Monitor:
             self._reset_attack_accumulators()
             self._accumulate_attack_stats(stats)
             subtype = _classify_l7_subtype(stats)
+            self._attack_subtype = subtype
             return {
                 "type": "l7_flood",
                 "attack_family": "http_flood",
@@ -3439,7 +3811,10 @@ class L7Monitor:
                 self._baseline_rps = max(rps, 1.0)
                 self._baseline_samples = 1
                 summary = self.get_attack_summary()
-                subtype = _classify_l7_subtype(stats)
+                # The closing window is usually empty or quiet, so it cannot
+                # describe the attack; keep the type found while it was running.
+                subtype = (_classify_l7_subtype(stats) if total >= 50
+                           else getattr(self, "_attack_subtype", "") or _classify_l7_subtype(stats))
                 return {
                     "type": "l7_flood_end",
                     "duration_seconds": round(elapsed, 1),
@@ -3473,6 +3848,13 @@ def classify_attack(tcp_pct: float, udp_pct: float, icmp_pct: float,
     # dns_detected is bool(analyser.dns_queries) — check the count, not just presence.
     if dns_detected and udp_pct > 50:
         return "dns_flood"
+    # Multi-vector first: a 50/50 UDP + ICMP (or UDP + SYN) flood used to be
+    # caught by the "UDP over 45%" rule below and reported as a plain UDP flood.
+    # Both protocols must be strongly elevated (>35% each); normal internet
+    # traffic (~65% TCP / ~30% UDP) does not qualify.
+    _top2 = sorted([tcp_pct, udp_pct, icmp_pct], reverse=True)
+    if _top2[0] > 35 and _top2[1] > 35:
+        return "multi_vector"
     if udp_pct > 45:
         return "udp_flood"
     if tcp_pct > 45 and syn_ratio > 0.5:
@@ -3541,8 +3923,10 @@ def classify_subtype(family: str, top_ports: list = None,
                           3283: "apple_remote_amplification"}
             if top_src_port in _amp_ports:
                 return _amp_ports[top_src_port]
-            if top_port in _amp_ports:
+            if not _src_ports and top_port in _amp_ports:
                 return _amp_ports[top_port]
+            if top_port == 53:
+                return "dns_query_flood"
         return ""
 
     # ── UDP subtypes ──
@@ -3562,11 +3946,18 @@ def classify_subtype(family: str, top_ports: list = None,
                       161: "snmp_amplification", 3702: "wsd_amplification",
                       5353: "mdns_amplification", 1194: "openvpn_amplification",
                       3283: "apple_remote_amplification"}
-        # Check source ports first (amplification comes FROM reflector ports)
+        # Amplification is defined by the reflector's SOURCE port. Traffic TO
+        # port 53 is a query flood against a DNS server, not amplification.
         if top_src_port in _amp_ports:
             return _amp_ports[top_src_port]
-        if top_port in _amp_ports:
+        if not _src_ports and top_port in _amp_ports:
+            # No source-port data (some flow exports): fall back to the
+            # destination port, except small packets to 53, which are queries.
+            if top_port == 53 and 0 < avg_pkt_len <= 512:
+                return "dns_query_flood"
             return _amp_ports[top_port]
+        if top_port == 53:
+            return "dns_query_flood"
         if avg_pkt_len > 0 and avg_pkt_len < 100:
             return "small_packet_flood"
         if avg_pkt_len > 1200:
@@ -3602,7 +3993,7 @@ def classify_subtype(family: str, top_ports: list = None,
                       1900: "ssdp_amplification"}
         if top_src_port in _amp_ports:
             return "multi_" + _amp_ports[top_src_port]
-        if top_port in _amp_ports:
+        if not _src_ports and top_port in _amp_ports:
             return "multi_" + _amp_ports[top_port]
         return "multi_mixed"
 
@@ -3852,12 +4243,27 @@ class ServicePortDetector:
                         addr_cidr = line.split()[1]
                         ip = addr_cidr.split("/")[0]
                         safe.add(ip)
-                        # Also add /24 subnet neighbors
+                        # /24 neighbours only on private networks. On a public
+                        # address the /24 is other customers of the same host
+                        # (Linode, OVH, Hetzner), and an attacker renting a VPS
+                        # next door must still be blockable.
                         parts = ip.split(".")
-                        if len(parts) == 4:
+                        try:
+                            import ipaddress as _ipa
+                            _private = _ipa.ip_address(ip).is_private
+                        except ValueError:
+                            _private = False
+                        if len(parts) == 4 and _private:
                             prefix = ".".join(parts[:3]) + "."
                             for i in range(256):
                                 safe.add(prefix + str(i))
+            # Always protect the default gateway(s)
+            r = subprocess.run(["ip", "-4", "route", "show", "default"],
+                               capture_output=True, text=True, timeout=5)
+            for line in r.stdout.splitlines():
+                bits = line.split()
+                if "via" in bits:
+                    safe.add(bits[bits.index("via") + 1])
         except Exception as e:
             logger.debug("Auto-safelist IP detection: %s", e)
         self._auto_safelist = safe
@@ -4669,9 +5075,32 @@ class Agent:
         1. Scapy packet inspection (ground truth — sees drops)
         2. Flow collector data (upstream router visibility)
         3. /proc/net/snmp (kernel counters only)"""
+        # When the attack is visible in flow data but not on this host's own
+        # interface (transit/monitoring nodes), the flow records describe it and
+        # the local packets do not.
+        if (self.flow and self.flow.aggregator.flow_count > 0
+                and self.flow.aggregator.pps > max(self.monitor.pps * 2, 1)):
+            return {
+                "tcp": self.flow.aggregator.tcp_pct,
+                "udp": self.flow.aggregator.udp_pct,
+                "icmp": self.flow.aggregator.icmp_pct,
+                "other": 0,
+            }
         scapy_proto = self.analyser.protocol_breakdown()
-        if sum(scapy_proto.values()) > 0:
+        if sum(v for k, v in scapy_proto.items() if k != "fragments") > 0:
             return scapy_proto
+        # tcpdump mode before the incident capture has fed the analyser:
+        # the ring tailer's rolling window is real packet data.
+        if self.pcap.pcap_mode == "tcpdump" and self.pcap.enabled:
+            _w = self.pcap.tailer.window(5)
+            _tot = _w["tcp"] + _w["udp"] + _w["icmp"] + _w["other"]
+            if _tot > 20:
+                return {
+                    "tcp": round(_w["tcp"] / _tot * 100, 1),
+                    "udp": round(_w["udp"] / _tot * 100, 1),
+                    "icmp": round(_w["icmp"] / _tot * 100, 1),
+                    "other": round(_w["other"] / _tot * 100, 1),
+                }
         # Flow collector has per-protocol breakdowns from flow records
         if self.flow and self.flow.aggregator.flow_count > 0:
             return {
@@ -5082,10 +5511,20 @@ class Agent:
             # (e.g. 10s open → 10s close → 10s open) that cause alert fatigue.
             # Exception: truly massive spikes (>5x floor) bypass the cooldown
             # because those are unambiguously real attacks.
+            # A flood that keeps going through the cooldown is a new wave, not a
+            # flap: after 10 consecutive seconds above threshold it opens anyway,
+            # so an attacker switching vectors right after an incident closes is
+            # still caught.
             if _trigger and self._last_attack_end > 0:
                 _cd_elapsed = time.monotonic() - self._last_attack_end
                 if _cd_elapsed < _cooldown and pps < _absolute_floor * 5:
-                    _trigger = False
+                    self._cooldown_above = getattr(self, "_cooldown_above", 0) + 1
+                    if self._cooldown_above < 10:
+                        _trigger = False
+                else:
+                    self._cooldown_above = 0
+            elif not _trigger:
+                self._cooldown_above = 0
 
             # Sustained-attack confirmation: require N consecutive ticks above
             # threshold before opening an incident (default 3, configurable via
@@ -5094,7 +5533,17 @@ class Agent:
             # Exception: massive floods (>5x floor) trigger immediately.
             if _trigger:
                 self._above_count = getattr(self, '_above_count', 0) + 1
-                if self._above_count < self._confirm_ticks and pps < _absolute_floor * 5:
+                # The further above threshold, the less confirmation it needs:
+                # a brief spike just over the line waits the full confirm_ticks,
+                # a flood at twice the threshold opens after 2 ticks, at four
+                # times after 1. Anything over 5x the floor opens immediately.
+                _ratio = pps / max(_effective_threshold, 1)
+                _needed = self._confirm_ticks
+                if _ratio >= 4:
+                    _needed = 1
+                elif _ratio >= 2:
+                    _needed = min(_needed, 2)
+                if self._above_count < _needed and pps < _absolute_floor * 5:
                     _trigger = False  # wait for sustained confirmation
             else:
                 self._above_count = 0
@@ -5189,6 +5638,13 @@ class Agent:
 
         self.peak_pps = self.monitor.pps
         self.peak_bps = self.monitor.bps
+        self._live_snapshot = None
+        self._attack_via_flow = bool(self.flow is not None
+                                     and self.flow.aggregator.pps > max(self.monitor.pps * 2, 1))
+        if self._attack_via_flow:
+            logger.info("Attack is visible in flow data (flow %.0f pps vs %.0f pps on %s); "
+                        "flow records will describe it", self.flow.aggregator.pps,
+                        self.monitor.pps, self.monitor.interface)
         if self.flow and self.flow.aggregator.pps > self.peak_pps:
             self.peak_pps = self.flow.aggregator.pps
             self.peak_bps = self.flow.aggregator.bps
@@ -5198,6 +5654,11 @@ class Agent:
         self.velocity_curve.clear()
         self.analyser.reset()
         self.last_update = time.monotonic()
+        if self.pcap.pcap_mode == "tcpdump":
+            # The first update feeds the analyser; detection itself only reads a
+            # small window so the incident opens without delay on a busy host.
+            self.pcap.tailer.reset()
+            self._last_ring_feed = time.monotonic() - 5
 
         # Flush buffered metrics immediately so dashboard sees the spike
         self._flush_metrics()
@@ -5224,50 +5685,33 @@ class Agent:
             if _syn_c + _ack_c > 0:
                 _syn_est = _syn_c / (_syn_c + _ack_c)
 
-        # tcpdump mode: parse ring files for protocol classification + source IPs
+        # tcpdump mode: classify from the last few seconds the ring tailer saw.
+        # Those seconds are the confirmation ticks, so they are attack traffic.
         _ring_total = _ring_tcp + _ring_udp + _ring_icmp
         _tcpdump_src_ips: dict[str, int] = {}
-        if self.pcap.pcap_mode == "tcpdump" and _ring_total == 0 and self.pcap._ring_dir:
+        _tcpdump_dports: dict = {}
+        _ring_other = 0
+        if self.pcap.pcap_mode == "tcpdump" and _ring_total == 0:
             try:
-                import glob, subprocess
-                ring_files = sorted(glob.glob(os.path.join(self.pcap._ring_dir, "ring_*.pcap")))
-                if ring_files:
-                    # Read up to 500 packets from the most recent ring file
-                    latest = ring_files[-1]
-                    out = subprocess.run(
-                        ["tcpdump", "-nn", "-r", latest, "-c", "500", "-q"],
-                        capture_output=True, text=True, timeout=5)
-                    for _tline in out.stdout.splitlines():
-                        if "UDP" in _tline or "udp" in _tline:
-                            _ring_udp += 1
-                        elif "TCP" in _tline or "Flags" in _tline:
-                            _ring_tcp += 1
-                            if " S " in _tline or "[S]" in _tline:
-                                _syn_c += 1
-                            if "[.]" in _tline or " ack " in _tline:
-                                _ack_c += 1
-                        elif "ICMP" in _tline or "icmp" in _tline:
-                            _ring_icmp += 1
-                        # Extract source IP: format is "IP <src_ip>.<port> > <dst>"
-                        # or "IP <src_ip> > <dst>" for ICMP
-                        _ip_match = re.match(r'.* IP (\d+\.\d+\.\d+\.\d+)', _tline)
-                        if _ip_match:
-                            _src = _ip_match.group(1)
-                            _tcpdump_src_ips[_src] = _tcpdump_src_ips.get(_src, 0) + 1
-                    if _syn_c + _ack_c > 0:
-                        _syn_est = _syn_c / (_syn_c + _ack_c)
-                    if _tcpdump_src_ips:
-                        logger.info("tcpdump ring: extracted %d unique source IPs from %s",
-                                    len(_tcpdump_src_ips), os.path.basename(latest))
+                _w = self.pcap.tailer.window(max(3, self._confirm_ticks), max_packets=5000)
             except Exception as _e:
-                logger.debug("tcpdump ring parse for classify: %s", _e)
+                logger.debug("ring tailer at detection: %s", _e)
+                _w = {"tcp": 0, "udp": 0, "icmp": 0, "other": 0, "syn": 0, "ack": 0, "src": {}, "dport": {}}
+            _ring_tcp, _ring_udp, _ring_icmp, _ring_other = _w["tcp"], _w["udp"], _w["icmp"], _w["other"]
+            _syn_c, _ack_c = _w["syn"], _w["ack"]
+            if _syn_c + _ack_c > 0:
+                _syn_est = _syn_c / (_syn_c + _ack_c)
+            _tcpdump_src_ips = _w["src"]
+            _tcpdump_dports = _w["dport"]
 
         # Use ring buffer protocol data if available, fall back to SNMP
-        _ring_total = _ring_tcp + _ring_udp + _ring_icmp
+        _ring_total = _ring_tcp + _ring_udp + _ring_icmp + _ring_other
+        _init_other = 0.0
         if _ring_total > 10:
             _init_tcp = round(_ring_tcp / _ring_total * 100, 1)
             _init_udp = round(_ring_udp / _ring_total * 100, 1)
             _init_icmp = round(_ring_icmp / _ring_total * 100, 1)
+            _init_other = round(_ring_other / _ring_total * 100, 1)
         elif self.flow and self.flow.aggregator.flow_count > 0:
             _init_tcp = self.flow.aggregator.tcp_pct
             _init_udp = self.flow.aggregator.udp_pct
@@ -5279,9 +5723,10 @@ class Agent:
 
         family = classify_attack(_init_tcp, _init_udp, _init_icmp,
                                  syn_ratio=_syn_est,
-                                 dns_detected=len(self.analyser.dns_queries) >= 10,
+                                 dns_detected=sum(self.analyser.dns_queries.values()) >= 10,
                                  top_ports=self.analyser.top_dst_ports(),
                                  tcp_flags=dict(self.analyser.tcp_flags),
+                                 other_pct=_init_other,
                                  fragment_pct=self.analyser.fragment_pct())
         # Enrich classification with IOC threat intel
         family, _init_subtype, _init_tool, _ = enrich_from_ioc(
@@ -5341,6 +5786,11 @@ class Agent:
             _sorted_td = sorted(_tcpdump_src_ips.items(), key=lambda x: x[1], reverse=True)[:20]
             inc_data["top_src_ips"] = [{"ip": ip, "count": c} for ip, c in _sorted_td]
             inc_data["source_ip_count"] = len(_tcpdump_src_ips)
+            if _tcpdump_dports:
+                _sorted_dp = sorted(_tcpdump_dports.items(), key=lambda x: x[1], reverse=True)[:20]
+                inc_data["top_dst_ports"] = [{"port": p, "count": c} for p, c in _sorted_dp]
+            inc_data["protocol_breakdown"] = {"tcp": _init_tcp, "udp": _init_udp,
+                                              "icmp": _init_icmp, "other": _init_other}
         try:
             result = self.api.open_incident(inc_data)
         except Exception as exc:
@@ -5451,7 +5901,7 @@ class Agent:
         proto = self._proto_breakdown()
         family = classify_attack(proto["tcp"], proto["udp"], proto["icmp"],
                                  syn_ratio=self.analyser.syn_ratio(),
-                                 dns_detected=len(self.analyser.dns_queries) >= 10,
+                                 dns_detected=sum(self.analyser.dns_queries.values()) >= 10,
                                  top_ports=self.analyser.top_dst_ports(),
                                  tcp_flags=dict(self.analyser.tcp_flags),
                                  other_pct=proto.get("other", 0.0),
@@ -5521,6 +5971,19 @@ class Agent:
 
     # ── Standard attack lifecycle ─────────────────────────────────
 
+    def _feed_ring_sample(self) -> None:
+        """tcpdump mode: add a sample of the packets written since the last
+        call to the analyser, weighted to the packet count the kernel saw."""
+        if self.pcap.pcap_mode != "tcpdump" or not self.pcap.enabled:
+            return
+        now = time.monotonic()
+        last = getattr(self, "_last_ring_feed", 0.0) or (now - 5)
+        self._last_ring_feed = now
+        try:
+            self.pcap.tailer.feed_analyser(self.monitor.pps * max(1.0, now - last))
+        except Exception as exc:
+            logger.debug("ring sample feed failed: %s", exc)
+
     def _update_attack(self) -> None:
         if not self.incident_uuid:
             logger.warning("Skipping attack update — no incident UUID")
@@ -5532,15 +5995,29 @@ class Agent:
             "pps": round(self.monitor.pps, 1),
         })
 
+        # Only sample while the flood is still running, so the decay seconds
+        # after it stops do not dilute the attack's statistics.
+        if self.monitor.pps >= self.threshold:
+            self._feed_ring_sample()
         proto = self._proto_breakdown()
         _frag_pct = self.analyser.fragment_pct()
         _upd_flags = dict(self.analyser.tcp_flags)
         if not any(_upd_flags.values()) and self.pcap.pcap_mode == "tcpdump" and self.pcap.enabled:
             _upd_flags = self.pcap.sample_tcp_flags_from_ring()
-        if not self._classification_locked:
+        # Only vote while traffic is still above threshold: once the flood stops,
+        # the remaining seconds are ordinary background traffic and must not
+        # decide what the attack was.
+        _live_pps = self.monitor.pps
+        if self.flow and self.flow.aggregator.pps > _live_pps:
+            _live_pps = self.flow.aggregator.pps
+        if not self._classification_locked and _live_pps < self.threshold:
+            family = self._classification_votes.get("_last") or "unknown"
+            _upd_subtype = None
+            _upd_tool = None
+        elif not self._classification_locked:
             family = classify_attack(proto["tcp"], proto["udp"], proto["icmp"],
                                      syn_ratio=self.analyser.syn_ratio(),
-                                     dns_detected=len(self.analyser.dns_queries) >= 10,
+                                     dns_detected=sum(self.analyser.dns_queries.values()) >= 10,
                                      top_ports=self.analyser.top_dst_ports(),
                                      tcp_flags=_upd_flags,
                                      other_pct=proto.get("other", 0.0),
@@ -5571,31 +6048,38 @@ class Agent:
             _src_count = self.flow.aggregator.src_ip_count
             _top_ips = [{"ip": ip, "count": pkts}
                         for ip, pkts in self.flow.aggregator.top_src_ips(20)]
-        if self.flow and len(self.flow.aggregator.top_dst_ports(20)) > len(_scapy_top_ports):
+        if self.flow and (len(self.flow.aggregator.top_dst_ports(20)) > len(_scapy_top_ports)
+                          or (getattr(self, "_attack_via_flow", False)
+                              and self.flow.aggregator.top_dst_ports(20))):
             _top_ports = [{"port": p, "count": pkts}
                           for p, pkts in self.flow.aggregator.top_dst_ports(20)]
-        # Fallback: extract source IPs from tcpdump ring if scapy and flow have nothing
-        if not _top_ips and self.pcap.pcap_mode == "tcpdump" and self.pcap._ring_dir:
-            try:
-                import glob, subprocess
-                _ring_files = sorted(glob.glob(os.path.join(self.pcap._ring_dir, "ring_*.pcap")))
-                if _ring_files:
-                    _out = subprocess.run(
-                        ["tcpdump", "-nn", "-r", _ring_files[-1], "-c", "500", "-q"],
-                        capture_output=True, text=True, timeout=5)
-                    _td_ips: dict[str, int] = {}
-                    for _tl in _out.stdout.splitlines():
-                        _m = re.match(r'.* IP (\d+\.\d+\.\d+\.\d+)', _tl)
-                        if _m:
-                            _s = _m.group(1)
-                            _td_ips[_s] = _td_ips.get(_s, 0) + 1
-                    if _td_ips:
-                        _sorted_td = sorted(_td_ips.items(), key=lambda x: x[1], reverse=True)[:20]
-                        _top_ips = [{"ip": ip, "count": c} for ip, c in _sorted_td]
-                        _src_count = max(_src_count, len(_td_ips))
-            except Exception:
-                pass
+        if (getattr(self, "_attack_via_flow", False) and self.flow
+                and self.flow.aggregator.src_ip_count > 0):
+            _src_count = max(self.flow.aggregator.src_ip_count, 1)
+            _top_ips = [{"ip": ip, "count": pkts}
+                        for ip, pkts in self.flow.aggregator.top_src_ips(20)]
+        # Fallback: source IPs and ports from the ring tailer if scapy and flow have nothing
+        if (not _top_ips or not _top_ports) and self.pcap.pcap_mode == "tcpdump":
+            _w = self.pcap.tailer.window(10)
+            if not _top_ips and _w["src"]:
+                _sorted_td = sorted(_w["src"].items(), key=lambda x: x[1], reverse=True)[:20]
+                _top_ips = [{"ip": ip, "count": c} for ip, c in _sorted_td]
+                _src_count = max(_src_count, len(_w["src"]))
+            if not _top_ports and _w["dport"]:
+                _sorted_dp = sorted(_w["dport"].items(), key=lambda x: x[1], reverse=True)[:20]
+                _top_ports = [{"port": p, "count": c} for p, c in _sorted_dp]
 
+        # Remember what the attack looked like while it was live, for flow-seen
+        # attacks whose flow data is gone by the time the incident resolves.
+        if _live_pps >= self.threshold:
+            self._live_snapshot = {"proto": proto, "top_ips": _top_ips,
+                                   "top_ports": _top_ports, "src_count": _src_count}
+        elif getattr(self, "_attack_via_flow", False) and getattr(self, "_live_snapshot", None):
+            # Flood over, flow data drained: keep reporting what it looked like
+            # instead of this host's background traffic.
+            _snap = self._live_snapshot
+            proto, _top_ips, _top_ports, _src_count = (
+                _snap["proto"], _snap["top_ips"], _snap["top_ports"], _snap["src_count"])
         update_payload = {
             "peak_pps": round(self.peak_pps, 1),
             "peak_bps": round(self.peak_bps, 1),
@@ -5628,6 +6112,9 @@ class Agent:
     def _end_attack(self) -> None:
         duration = time.time() - self.attack_start
         proto = self._proto_breakdown()
+        _snap = getattr(self, "_live_snapshot", None) if getattr(self, "_attack_via_flow", False) else None
+        if _snap:
+            proto = _snap["proto"]
         _top_ports = self.analyser.top_dst_ports()
         _src_ports = self.analyser.top_src_ports()
         _flags = dict(self.analyser.tcp_flags)
@@ -5639,7 +6126,7 @@ class Agent:
         family = classify_attack(
             proto["tcp"], proto["udp"], proto["icmp"],
             syn_ratio=self.analyser.syn_ratio(),
-            dns_detected=len(self.analyser.dns_queries) >= 10,
+            dns_detected=sum(self.analyser.dns_queries.values()) >= 10,
             top_ports=_top_ports,
             tcp_flags=_flags,
             other_pct=proto.get("other", 0.0),
@@ -5686,6 +6173,10 @@ class Agent:
         if self.flow and len(self.flow.aggregator.top_dst_ports(20)) > len(_top_ports):
             _top_ports_final = [{"port": p, "count": pkts}
                                 for p, pkts in self.flow.aggregator.top_dst_ports(20)]
+        if _snap:
+            _top_ips = _snap["top_ips"] or _top_ips
+            _top_ports_final = _snap["top_ports"] or _top_ports_final
+            _src_count = max(_src_count, _snap["src_count"])
 
         # Compute incident-level confidence score (0-100).
         # Combines multiple signals to distinguish real attacks from traffic spikes.
@@ -7828,6 +8319,78 @@ def install_service(quiet: bool = False) -> bool:
         return False
 
 
+_LEGACY_EXEC_RE = re.compile(r"^ExecStart=.*?/ftagent/agent\.py\s*$", re.M)
+
+
+def _repair_legacy_service_unit() -> None:
+    """Old installers wrote ExecStart=python3 /path/to/dist-packages/ftagent/agent.py.
+    That path changes or disappears on upgrade, and the service then fails on
+    every start (one install restarted 446,000 times without anyone noticing).
+    Rewrite only that line to the module form, which survives upgrades."""
+    svc_path = "/etc/systemd/system/ftagent.service"
+    try:
+        if os.geteuid() != 0 or not os.path.isfile(svc_path):
+            return
+        with open(svc_path) as f:
+            unit = f.read()
+        if not _LEGACY_EXEC_RE.search(unit):
+            return
+        python_path = shutil.which("python3") or sys.executable
+        fixed = _LEGACY_EXEC_RE.sub("ExecStart=%s -m ftagent" % python_path, unit)
+        with open(svc_path, "w") as f:
+            f.write(fixed)
+        os.system("systemctl daemon-reload >/dev/null 2>&1")
+        logger.warning("Rewrote the legacy ExecStart line in %s to '%s -m ftagent' "
+                       "so the service keeps starting after upgrades", svc_path, python_path)
+    except Exception as exc:
+        logger.debug("Legacy service unit check skipped: %s", exc)
+
+
+_INSTANCE_LOCK = None
+
+
+def _acquire_instance_lock() -> None:
+    """Allow one agent per host. Two copies run two packet captures into the
+    same ring directory, delete each other's files and double-report traffic."""
+    global _INSTANCE_LOCK
+    try:
+        import fcntl
+    except ImportError:
+        return
+    # /var/lib/ftagent is writable both for the hardened systemd unit and for a
+    # manual root run, so both always contend for the same lock file.
+    for path in ("/var/lib/ftagent/agent.lock", "/tmp/ftagent.lock"):
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            fh = open(path, "a+")
+            break
+        except OSError:
+            continue
+    else:
+        return
+    under_systemd = bool(os.environ.get("INVOCATION_ID"))
+    warned = False
+    while True:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fh.seek(0)
+            fh.truncate()
+            fh.write(str(os.getpid()))
+            fh.flush()
+            _INSTANCE_LOCK = fh
+            return
+        except BlockingIOError:
+            if not under_systemd:
+                print("  ftagent is already running on this host (probably as the "
+                      "systemd service). Check it with: sudo systemctl status ftagent")
+                sys.exit(1)
+            if not warned:
+                logger.warning("Another ftagent process holds %s; waiting for it to exit "
+                               "before starting (only one agent may run per host)", path)
+                warned = True
+            time.sleep(10)
+
+
 # ---------------------------------------------------------------------------
 # CLI: Test connectivity
 # ---------------------------------------------------------------------------
@@ -7929,6 +8492,9 @@ def main() -> None:
     # Check for updates on startup (non-blocking, logs only)
     if not args.no_update_check:
         check_for_updates(force=False, interactive=False)
+
+    _repair_legacy_service_unit()
+    _acquire_instance_lock()
 
     if cfg.get("mirror_mode"):
         agent = MirrorAgent(cfg)
